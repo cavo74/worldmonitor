@@ -12,6 +12,7 @@ import {
   fetchTelegramChannelPreview,
   formatTelegramTime,
   isUnpolledTelegramFeed,
+  telegramMediaPreviewUrl,
   type TelegramChannelPreview,
   type TelegramFeedResponse,
   type TelegramItem,
@@ -533,6 +534,7 @@ export class TelegramIntelPanel extends Panel {
         ),
       ),
       h('div', { className: 'telegram-intel-text' }, safeHtml(textHtml)),
+      this.renderMediaPreview(item),
       item.mediaUrls && item.mediaUrls.length > 0 ? h('div', { className: 'telegram-intel-media-grid' },
         ...item.mediaUrls.map(url => {
           const isVideo = url.match(/\.(mp4|webm|mov)(\?.*)?$/i);
@@ -567,6 +569,38 @@ export class TelegramIntelPanel extends Panel {
         }, t('components.telegramIntel.viewSource')),
       ),
     );
+  }
+
+  /**
+   * Thumbnail of a photo or video post, linking to the post on Telegram for the
+   * full image or playback. Removed if the thumbnail cannot be loaded, so a
+   * relay without the preview route shows the post as before.
+   */
+  private renderMediaPreview(item: TelegramItem): HTMLElement | null {
+    const previewUrl = telegramMediaPreviewUrl(item);
+    const postUrl = validateUrl(item.url);
+    if (!previewUrl || !postUrl) return null;
+    const isVideo = item.mediaKind === 'video';
+    const label = t(isVideo ? 'components.telegramIntel.openVideo' : 'components.telegramIntel.openPhoto');
+    const link = h('a', {
+      className: `telegram-intel-thumb${isVideo ? ' is-video' : ''}`,
+      href: postUrl,
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      title: label,
+      'aria-label': label,
+    },
+      h('img', {
+        className: 'telegram-intel-thumb-image',
+        src: previewUrl,
+        alt: '',
+        loading: 'lazy',
+        decoding: 'async',
+        onError: () => link.remove(),
+      }),
+      isVideo ? h('span', { className: 'telegram-intel-thumb-play', 'aria-hidden': 'true' }, '▶') : null,
+    );
+    return link;
   }
 
   private canUseFeed(): boolean {

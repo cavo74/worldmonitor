@@ -2250,6 +2250,8 @@
       "filterMiddleeast": "Middle East",
       "live": "LIVE",
       "viewSource": "View Source",
+      "openPhoto": "Open photo on Telegram",
+      "openVideo": "Play video on Telegram",
       "filterGeopolitics": "Geopolitics",
       "filterCyber": "Cyber"
     },

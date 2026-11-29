@@ -635,3 +635,110 @@ describe('server listTelegramFeed relay normalization', () => {
     assert.doesNotMatch(JSON.stringify(response), /relay\.internal/);
   });
 });
+
+describe('api/telegram-feed media previews', () => {
+  beforeEach(() => {
+    process.env.WS_RELAY_URL = 'https://relay.example.com';
+    process.env.RELAY_SHARED_SECRET = 'test-secret';
+    process.env.WM_SESSION_SECRET = SESSION_SECRET;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    restoreEnv();
+  });
+
+  const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+
+  it('passes mediaKind through the feed only for photo and video', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      enabled: true,
+      items: ['photo', 'video', 'sticker'].map((mediaKind, index) => ({
+        id: `deepstateua:${index + 1}`,
+        channel: 'deepstateua',
+        channelTitle: 'DeepState',
+        url: `https://t.me/deepstateua/${index + 1}`,
+        ts: '2026-11-29T10:00:00.000Z',
+        text: 'Update',
+        topic: 'conflict',
+        tags: [],
+        earlySignal: true,
+        mediaKind,
+      })),
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+    const handler = (await import(`../api/telegram-feed.js?t=${Date.now()}`)).default;
+    const data = await (await handler(await makeRequest())).json();
+    assert.deepEqual(data.items.map(item => item.mediaKind), ['photo', 'video', undefined]);
+  });
+
+  it('serves a relay thumbnail as a privately cached JPEG', async () => {
+    let requestedUrl = '';
+    let authorization = '';
+    globalThis.fetch = async (url, options) => {
+      requestedUrl = String(url);
+      authorization = options?.headers?.Authorization || '';
+      return new Response(JPEG, { status: 200, headers: { 'Content-Type': 'image/jpeg' } });
+    };
+
+    const handler = (await import(`../api/telegram-feed.js?t=${Date.now()}`)).default;
+    const res = await handler(await makeRequest('/api/telegram-feed?mode=media&id=DeepStateUA%3A42'));
+
+    assert.equal(requestedUrl, 'https://relay.example.com/telegram/media?id=deepstateua%3A42');
+    assert.equal(authorization, 'Bearer test-secret');
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'image/jpeg');
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('cache-control'), 'private, max-age=86400');
+    assert.match(res.headers.get('vary') || '', /Cookie/);
+    assert.deepEqual(new Uint8Array(await res.arrayBuffer()), JPEG);
+  });
+
+  it('rejects a malformed media id before contacting the relay', async () => {
+    let called = false;
+    globalThis.fetch = async () => { called = true; throw new Error('should not be called'); };
+
+    const handler = (await import(`../api/telegram-feed.js?t=${Date.now()}`)).default;
+    for (const id of ['deepstateua', 'deepstateua:abc', '../x:1', 'deep:1']) {
+      const res = await handler(await makeRequest(`/api/telegram-feed?mode=media&id=${encodeURIComponent(id)}`));
+      assert.equal(res.status, 400, id);
+    }
+    assert.equal(called, false);
+  });
+
+  it('refuses a relay answer that is not a JPEG instead of passing it through', async () => {
+    globalThis.fetch = async () => new Response('<svg onload="alert(1)"/>', {
+      status: 200,
+      headers: { 'Content-Type': 'image/svg+xml' },
+    });
+
+    const handler = (await import(`../api/telegram-feed.js?t=${Date.now()}`)).default;
+    const res = await handler(await makeRequest('/api/telegram-feed?mode=media&id=deepstateua%3A42'));
+    assert.equal(res.status, 502);
+    assert.match(res.headers.get('content-type') || '', /application\/json/);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+  });
+
+  it('keeps the relay 404 and 429 statuses without caching them', async () => {
+    for (const [status, retryAfter] of [[404, null], [429, '30']]) {
+      globalThis.fetch = async () => new Response(JSON.stringify({ error: 'x' }), {
+        status,
+        headers: { 'Content-Type': 'application/json', ...(retryAfter ? { 'Retry-After': retryAfter } : {}) },
+      });
+      const handler = (await import(`../api/telegram-feed.js?t=${Date.now()}`)).default;
+      const res = await handler(await makeRequest('/api/telegram-feed?mode=media&id=deepstateua%3A42'));
+      assert.equal(res.status, status);
+      assert.equal(res.headers.get('cache-control'), 'no-store');
+      assert.equal(res.headers.get('retry-after'), retryAfter);
+    }
+  });
+
+  it('requires a credential for media like every other mode', async () => {
+    globalThis.fetch = async () => { throw new Error('should not be called'); };
+    const handler = (await import(`../api/telegram-feed.js?t=${Date.now()}`)).default;
+    const res = await handler(new Request('https://worldmonitor.app/api/telegram-feed?mode=media&id=deepstateua%3A42', {
+      headers: { origin: 'https://worldmonitor.app' },
+    }));
+    assert.equal(res.status, 401);
+  });
+});

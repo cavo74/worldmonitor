@@ -15,8 +15,12 @@ export interface TelegramItem {
   tags: string[];
   earlySignal: boolean;
   mediaUrls?: string[];
+  /** The post carries a photo or video whose thumbnail the relay can serve. */
+  mediaKind?: TelegramMediaKind;
   watchlist?: boolean;
 }
+
+export type TelegramMediaKind = 'photo' | 'video';
 
 export interface TelegramFeedResponse {
   source: string;
@@ -116,6 +120,16 @@ function telegramFeedUrl(limit: number): string {
   return isDesktopRuntime() ? toRuntimeUrl(path) : toApiUrl(path);
 }
 
+/**
+ * Thumbnail URL for a post with `mediaKind`, or null where an <img> cannot
+ * authenticate: the desktop sidecar requires a header an image request cannot
+ * send, while the web API also accepts the session cookie.
+ */
+export function telegramMediaPreviewUrl(item: Pick<TelegramItem, 'id' | 'mediaKind'>): string | null {
+  if (!item.mediaKind || isDesktopRuntime()) return null;
+  return toApiUrl(`/api/telegram-feed?mode=media&id=${encodeURIComponent(item.id)}`);
+}
+
 function telegramResolveUrl(username: string): string {
   const path = `/api/telegram-feed?mode=resolve&username=${encodeURIComponent(username)}`;
   return isDesktopRuntime() ? toRuntimeUrl(path) : toApiUrl(path);
@@ -204,6 +218,7 @@ function parseTelegramItem(value: unknown): TelegramItem | null {
     tags: parsed.tags,
     earlySignal: parsed.earlySignal !== false,
     ...(Array.isArray(parsed.mediaUrls) ? { mediaUrls: parsed.mediaUrls.filter(value => typeof value === 'string') } : {}),
+    ...(parsed.mediaKind === 'photo' || parsed.mediaKind === 'video' ? { mediaKind: parsed.mediaKind } : {}),
     ...(parsed.watchlist === true ? { watchlist: true } : {}),
   };
 }

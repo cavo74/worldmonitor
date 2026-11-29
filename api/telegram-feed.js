@@ -41,6 +41,7 @@ const VARY_CREDENTIAL = 'Origin, Cookie, X-WorldMonitor-Key, X-Api-Key, Authoriz
  *   tags?: unknown[];
  *   earlySignal?: boolean;
  *   mediaUrls?: unknown[];
+ *   mediaKind?: unknown;
  * }} RawTelegramMessage
  */
 
@@ -70,6 +71,7 @@ const VARY_CREDENTIAL = 'Origin, Cookie, X-WorldMonitor-Key, X-Api-Key, Authoriz
  *   tags: string[];
  *   earlySignal: boolean;
  *   mediaUrls: string[];
+ *   mediaKind?: 'photo' | 'video';
  * }} TelegramFeedItem
  */
 
@@ -91,7 +93,16 @@ const TELEGRAM_RELAY_TIMEOUT_MS = {
   feed: 15_000,
   resolve: 20_000,
   channel: 22_000,
+  media: 20_000,
 };
+
+// A post's preview thumbnail (`mediaKind` on a feed item). One request per
+// visible photo or video post, so the ceiling sits well above a full panel.
+// The relay downloads each thumbnail once and caches it, so a repeat costs no
+// Telegram request.
+const TELEGRAM_MEDIA_ID_RE = /^[a-z][a-z0-9_]{4,31}:[1-9][0-9]{0,11}$/;
+const TELEGRAM_MEDIA_KINDS = new Set(['photo', 'video']);
+const TELEGRAM_MEDIA_MAX_BYTES = 256 * 1024;
 
 // `channel` is the fan-out mode: one request per watchlist entry, so the limit
 // has to clear TELEGRAM_WATCHLIST_MAX_ENTRIES (20) with room for a second tab
@@ -101,6 +112,7 @@ const TELEGRAM_RATE_LIMIT_POLICY = {
   feed: { scope: 'telegram-feed:feed', limit: 60, window: '60 s' },
   resolve: { scope: 'telegram-feed:resolve', limit: 30, window: '60 s' },
   channel: { scope: 'telegram-feed:channel', limit: 60, window: '60 s' },
+  media: { scope: 'telegram-feed:media', limit: 240, window: '60 s' },
 };
 
 /**
@@ -188,6 +200,7 @@ async function normalizeTelegramMessage(message) {
     tags: toTextArray(message.tags),
     earlySignal: Boolean(message.earlySignal),
     mediaUrls: toTextArray(message.mediaUrls, toHttpUrl),
+    ...(TELEGRAM_MEDIA_KINDS.has(toText(message.mediaKind)) ? { mediaKind: /** @type {'photo' | 'video'} */ (toText(message.mediaKind)) } : {}),
   };
 }
 
@@ -229,6 +242,43 @@ function normalizeTelegramPreview(value) {
     memberCount: Number.isFinite(memberCount) && memberCount >= 0 ? Math.floor(memberCount) : null,
     url: `https://t.me/${username}`,
   };
+}
+
+/**
+ * Pass a relay thumbnail through as a JPEG. The type is pinned rather than
+ * copied from the relay, and anything that is not a small JPEG is refused, so
+ * this route can only ever answer with an image.
+ *
+ * @param {Response} response
+ * @param {Record<string, string>} corsHeaders
+ */
+async function buildTelegramMediaResponse(response, corsHeaders) {
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (!response.ok || !contentType.startsWith('image/jpeg')) {
+    const status = response.status === 404 || response.status === 429 ? response.status : 502;
+    const retryAfter = status === 429 ? response.headers.get('retry-after') : null;
+    return jsonResponse({ error: status === 404 ? 'Telegram media preview not found' : 'Telegram media preview unavailable' }, status, {
+      'Cache-Control': 'no-store',
+      ...(retryAfter ? { 'Retry-After': retryAfter } : {}),
+      ...corsHeaders,
+    });
+  }
+  const bytes = await response.arrayBuffer();
+  if (bytes.byteLength === 0 || bytes.byteLength > TELEGRAM_MEDIA_MAX_BYTES) {
+    return jsonResponse({ error: 'Telegram media preview unavailable' }, 502, { 'Cache-Control': 'no-store', ...corsHeaders });
+  }
+  return new Response(bytes, {
+    status: 200,
+    headers: {
+      ...corsHeaders,
+      'Content-Type': 'image/jpeg',
+      'X-Content-Type-Options': 'nosniff',
+      // A post's thumbnail never changes. `private` for the same reason as the
+      // feed: availability depends on the request credential.
+      'Cache-Control': 'private, max-age=86400',
+      'Vary': VARY_CREDENTIAL,
+    },
+  });
 }
 
 export default async function handler(req) {
@@ -313,7 +363,14 @@ export default async function handler(req) {
   try {
     const params = new URLSearchParams();
     let relayPath = '/telegram/feed';
-    if (mode === 'resolve' || mode === 'channel') {
+    if (mode === 'media') {
+      const id = toText(url.searchParams.get('id')).trim().toLowerCase();
+      if (!TELEGRAM_MEDIA_ID_RE.test(id)) {
+        return jsonResponse({ error: 'Invalid Telegram media id' }, 400, { 'Cache-Control': 'no-store', ...corsHeaders });
+      }
+      relayPath = '/telegram/media';
+      params.set('id', id);
+    } else if (mode === 'resolve' || mode === 'channel') {
       const username = toTelegramUsername(url.searchParams.get('username'));
       if (!username) {
         return jsonResponse({ error: 'Invalid public Telegram username' }, 400, { 'Cache-Control': 'no-store', ...corsHeaders });
@@ -377,6 +434,10 @@ export default async function handler(req) {
         'User-Agent': 'WorldMonitor/1.0',
       }),
     }, TELEGRAM_RELAY_TIMEOUT_MS[mode]);
+
+    if (mode === 'media') {
+      return await buildTelegramMediaResponse(response, corsHeaders);
+    }
 
     const body = await response.text();
     const retryAfter = response.headers.get('retry-after');

@@ -6,6 +6,7 @@ import {
   fetchTelegramFeed,
   fetchTelegramChannelFeed,
   fetchTelegramChannelPreview,
+  telegramMediaPreviewUrl,
 } from '../src/services/telegram-intel';
 
 const originalFetch = globalThis.fetch;
@@ -157,6 +158,30 @@ describe('telegram-intel service', () => {
     const feed = await fetchTelegramChannelFeed('defenderdome', 20);
 
     assert.equal(feed.items[0]?.textTruncated, true);
+  });
+
+  it('keeps only known media kinds and builds the preview URL from the item id', async () => {
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      source: 'telegram',
+      enabled: true,
+      items: ['photo', 'video', 'sticker'].map((mediaKind, index) => ({
+        id: `deepstateua:${index + 1}`,
+        channel: 'deepstateua',
+        channelTitle: 'DeepState',
+        url: `https://t.me/deepstateua/${index + 1}`,
+        ts: '2026-11-29T10:00:00.000Z',
+        text: 'Update',
+        topic: 'conflict',
+        tags: [],
+        mediaKind,
+      })),
+    }), { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch;
+
+    const feed = await fetchTelegramChannelFeed('deepstateua', 20);
+
+    assert.deepEqual(feed.items.map(item => item.mediaKind), ['photo', 'video', undefined]);
+    assert.match(telegramMediaPreviewUrl(feed.items[0]!) ?? '', /\/api\/telegram-feed\?mode=media&id=deepstateua%3A1$/);
+    assert.equal(telegramMediaPreviewUrl(feed.items[2]!), null);
   });
 
   it('keeps the last feed while a restarted relay has not polled yet', async () => {

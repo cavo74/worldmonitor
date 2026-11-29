@@ -69,6 +69,7 @@ try {
 }
 const { createPollGenerationGuard } = require('./lib/poll-generation-guard.cjs');
 const { createXPollCycle, xPollSlot } = require('./lib/x-poll-cycle.cjs');
+const { createTelegramMediaPreviewStore } = require('./lib/telegram-media-preview.cjs');
 const { accumulateTickerMentions, rankTickers } = require('./lib/wsb-tickers.cjs');
 const { createGuardedLookup, SSRF_BLOCKED_ERROR_CODE } = require('./lib/notification-webhook-ssrf.cjs');
 // API fan-out of rss_alert / market_alert queue messages to the Shipping v2
@@ -1502,6 +1503,23 @@ const TELEGRAM_MAX_CONSECUTIVE_RPC_TIMEOUTS = Math.floor(
   readTelegramNumberEnv('TELEGRAM_MAX_CONSECUTIVE_RPC_TIMEOUTS', 3, 1, 20),
 );
 const TELEGRAM_USERNAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{4,31}$/;
+// A thumbnail lives on the media DC, whose first download also exports the
+// session's authorization there, so allow more than one plain RPC.
+const TELEGRAM_MEDIA_DOWNLOAD_TIMEOUT_MS = readTelegramNumberEnv('TELEGRAM_MEDIA_DOWNLOAD_TIMEOUT_MS', 15_000, 10);
+// Preview thumbnails for photo and video posts, downloaded on first request.
+// See scripts/lib/telegram-media-preview.cjs.
+const telegramMediaPreviews = createTelegramMediaPreviewStore({
+  parseFloodWaitMs: error => parseTelegramFloodWaitMs(error),
+  download: async (preview, id) => {
+    assertTelegramRpcAllowed();
+    const connection = await initTelegramClientIfNeeded();
+    return withTimeout(
+      Promise.resolve(connection.client.downloadMedia(preview.media, { thumb: preview.thumb })),
+      TELEGRAM_MEDIA_DOWNLOAD_TIMEOUT_MS,
+      `downloadMediaPreview(${id})`,
+    );
+  },
+});
 const telegramResolveCache = new Map();
 const telegramChannelCache = new Map();
 const telegramNegativeCache = new Map();
@@ -1583,8 +1601,11 @@ function normalizeTelegramMessage(msg, channel) {
   const text = textRaw.slice(0, isSaudiCivilDefense
     ? MAX_POST_CHARS : TELEGRAM_MAX_TEXT_CHARS);
   const ts = msg?.date ? new Date(msg.date * 1000).toISOString() : isSaudiCivilDefense ? '' : new Date().toISOString();
+  const id = `${handle}:${msg.id}`;
+  // Records which thumbnail the post has; nothing is downloaded here.
+  const mediaKind = msg?.media ? telegramMediaPreviews.remember(id, msg.media) : null;
   return {
-    id: `${handle}:${msg.id}`,
+    id,
     source: 'telegram',
     channel: handle,
     channelTitle: channel.label || handle,
@@ -1595,6 +1616,7 @@ function normalizeTelegramMessage(msg, channel) {
     topic: channel.topic || 'other',
     tags: [channel.region].filter(Boolean),
     earlySignal: true,
+    ...(mediaKind ? { mediaKind } : {}),
   };
 }
 
@@ -14384,6 +14406,27 @@ async function handleRelayRequest(req, res) {
       const status = getTelegramErrorStatus(e);
       res.writeHead(status, getTelegramErrorHeaders(e));
       res.end(JSON.stringify({ error: getTelegramPublicErrorMessage(status) }));
+    }
+  } else if (pathname === '/telegram/media') {
+    try {
+      const url = new URL(req.url, `http://localhost:${PORT}`);
+      const bytes = await telegramMediaPreviews.get(url.searchParams.get('id') || '');
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg',
+        'Content-Length': String(bytes.length),
+        'X-Content-Type-Options': 'nosniff',
+        // Same posture as the post bodies: the API layer decides who may see it.
+        'Cache-Control': 'no-store',
+        'CDN-Cache-Control': 'no-store',
+      });
+      res.end(bytes);
+    } catch (e) {
+      const status = getTelegramErrorStatus(e);
+      if (status !== 400 && status !== 404) {
+        logThrottled('warn', `telegram-media-${status}`, `[Relay] Telegram media preview failed (${status}):`, e?.errorMessage || e?.message || String(e));
+      }
+      res.writeHead(status, getTelegramErrorHeaders(e));
+      res.end(JSON.stringify({ error: status === 404 ? 'Telegram media preview not found' : getTelegramPublicErrorMessage(status) }));
     }
   } else if (pathname === '/telegram' || pathname === '/telegram/feed') {
     try {
