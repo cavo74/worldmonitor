@@ -6,6 +6,7 @@ import {
   fetchTelegramFeed,
   fetchTelegramChannelFeed,
   fetchTelegramChannelPreview,
+  loadTelegramMediaPreview,
   telegramMediaPreviewUrl,
 } from '../src/services/telegram-intel';
 
@@ -182,6 +183,29 @@ describe('telegram-intel service', () => {
     assert.deepEqual(feed.items.map(item => item.mediaKind), ['photo', 'video', undefined]);
     assert.match(telegramMediaPreviewUrl(feed.items[0]!) ?? '', /\/api\/telegram-feed\?mode=media&id=deepstateua%3A1$/);
     assert.equal(telegramMediaPreviewUrl(feed.items[2]!), null);
+  });
+
+  it('loads a thumbnail through fetch into a cached object URL and retries failures', async () => {
+    const requested: string[] = [];
+    let status = 503;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      requested.push(String(input));
+      return status === 200
+        ? new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), { status: 200, headers: { 'content-type': 'image/jpeg' } })
+        : new Response('{}', { status, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+    const item = { id: 'deepstateua:77', mediaKind: 'photo' as const };
+
+    assert.equal(await loadTelegramMediaPreview(item), null);
+    status = 200;
+    const objectUrl = await loadTelegramMediaPreview(item);
+    assert.match(objectUrl ?? '', /^blob:/);
+    assert.equal(await loadTelegramMediaPreview(item), objectUrl);
+    assert.equal(requested.length, 2, 'a failure is retried, a success is reused');
+    assert.match(requested[0]!, /\/api\/telegram-feed\?mode=media&id=deepstateua%3A77$/);
+    assert.equal(await loadTelegramMediaPreview({ id: 'deepstateua:78' }), null);
+    assert.equal(requested.length, 2, 'text posts never fetch');
+    URL.revokeObjectURL(objectUrl!);
   });
 
   it('keeps the last feed while a restarted relay has not polled yet', async () => {

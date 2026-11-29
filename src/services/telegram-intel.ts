@@ -120,14 +120,55 @@ function telegramFeedUrl(limit: number): string {
   return isDesktopRuntime() ? toRuntimeUrl(path) : toApiUrl(path);
 }
 
-/**
- * Thumbnail URL for a post with `mediaKind`, or null where an <img> cannot
- * authenticate: the desktop sidecar requires a header an image request cannot
- * send, while the web API also accepts the session cookie.
- */
+/** API URL of the thumbnail for a post with `mediaKind`; null for desktop. */
 export function telegramMediaPreviewUrl(item: Pick<TelegramItem, 'id' | 'mediaKind'>): string | null {
   if (!item.mediaKind || isDesktopRuntime()) return null;
   return toApiUrl(`/api/telegram-feed?mode=media&id=${encodeURIComponent(item.id)}`);
+}
+
+// Thumbnails are loaded with fetch(), not an <img src>: the route is
+// credential-gated and the browser's session credential travels in the
+// X-WorldMonitor-Key header that the wm-session fetch interceptor adds, which an
+// image request cannot carry (a bare <img> answered 401). The bytes become an
+// object URL, kept in a small LRU so a re-render reuses it; an evicted URL is
+// revoked. A failed load is not cached, so a later render retries it.
+const MEDIA_PREVIEW_CACHE_MAX = 120;
+const mediaPreviewCache = new Map<string, Promise<string | null>>();
+
+function evictMediaPreviews(): void {
+  while (mediaPreviewCache.size > MEDIA_PREVIEW_CACHE_MAX) {
+    const oldestKey = mediaPreviewCache.keys().next().value;
+    if (oldestKey == null) break;
+    const oldest = mediaPreviewCache.get(oldestKey);
+    mediaPreviewCache.delete(oldestKey);
+    void oldest?.then(url => { if (url) URL.revokeObjectURL(url); });
+  }
+}
+
+/** Resolve an object URL for a post's thumbnail, or null when there is none. */
+export function loadTelegramMediaPreview(item: Pick<TelegramItem, 'id' | 'mediaKind'>): Promise<string | null> {
+  const url = telegramMediaPreviewUrl(item);
+  if (!url) return Promise.resolve(null);
+  const cached = mediaPreviewCache.get(item.id);
+  if (cached) {
+    mediaPreviewCache.delete(item.id);
+    mediaPreviewCache.set(item.id, cached);
+    return cached;
+  }
+  const request = fetch(url)
+    .then(async response => {
+      const contentType = response.headers.get('content-type') || '';
+      if (!response.ok || !contentType.startsWith('image/jpeg')) return null;
+      return URL.createObjectURL(await response.blob());
+    })
+    .catch(() => null)
+    .then(objectUrl => {
+      if (!objectUrl && mediaPreviewCache.get(item.id) === request) mediaPreviewCache.delete(item.id);
+      return objectUrl;
+    });
+  mediaPreviewCache.set(item.id, request);
+  evictMediaPreviews();
+  return request;
 }
 
 function telegramResolveUrl(username: string): string {

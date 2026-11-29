@@ -12,6 +12,7 @@ import {
   fetchTelegramChannelPreview,
   formatTelegramTime,
   isUnpolledTelegramFeed,
+  loadTelegramMediaPreview,
   telegramMediaPreviewUrl,
   type TelegramChannelPreview,
   type TelegramFeedResponse,
@@ -102,6 +103,8 @@ export class TelegramIntelPanel extends Panel {
   private relayEnabled = false;
   private relayStarting = false;
   private disposed = false;
+  private thumbObserver: IntersectionObserver | null = null;
+  private readonly pendingThumbs = new WeakMap<Element, () => void>();
   private onAccessGranted: (() => void) | null = null;
   private previewState: PreviewState = { channel: null, error: null, loading: false, username: '' };
   private previewTimer: ReturnType<typeof setTimeout> | null = null;
@@ -455,6 +458,8 @@ export class TelegramIntelPanel extends Panel {
 
   private renderItems(): void {
     if (!this.canUseFeed()) return;
+    // Every render replaces the item nodes; stop watching the old thumbnails.
+    this.thumbObserver?.disconnect();
     const mergedItems = mergeTelegramItems(this.watchlistItems, this.baseItems);
     const filtered = this.activeTopic === 'all'
       ? mergedItems
@@ -573,15 +578,21 @@ export class TelegramIntelPanel extends Panel {
 
   /**
    * Thumbnail of a photo or video post, linking to the post on Telegram for the
-   * full image or playback. Removed if the thumbnail cannot be loaded, so a
-   * relay without the preview route shows the post as before.
+   * full image or playback. The bytes load when the post nears the viewport
+   * (see loadTelegramMediaPreview for why not a plain <img src>). The preview
+   * removes itself if there is no thumbnail, so a relay without the preview
+   * route shows the post as before.
    */
   private renderMediaPreview(item: TelegramItem): HTMLElement | null {
-    const previewUrl = telegramMediaPreviewUrl(item);
     const postUrl = validateUrl(item.url);
-    if (!previewUrl || !postUrl) return null;
+    if (!telegramMediaPreviewUrl(item) || !postUrl) return null;
     const isVideo = item.mediaKind === 'video';
     const label = t(isVideo ? 'components.telegramIntel.openVideo' : 'components.telegramIntel.openPhoto');
+    const image = h('img', {
+      className: 'telegram-intel-thumb-image',
+      alt: '',
+      decoding: 'async',
+    }) as HTMLImageElement;
     const link = h('a', {
       className: `telegram-intel-thumb${isVideo ? ' is-video' : ''}`,
       href: postUrl,
@@ -590,17 +601,39 @@ export class TelegramIntelPanel extends Panel {
       title: label,
       'aria-label': label,
     },
-      h('img', {
-        className: 'telegram-intel-thumb-image',
-        src: previewUrl,
-        alt: '',
-        loading: 'lazy',
-        decoding: 'async',
-        onError: () => link.remove(),
-      }),
+      image,
       isVideo ? h('span', { className: 'telegram-intel-thumb-play', 'aria-hidden': 'true' }, '▶') : null,
     );
+    image.addEventListener('error', () => link.remove());
+    this.whenNearViewport(link, () => {
+      void loadTelegramMediaPreview(item).then(objectUrl => {
+        if (this.disposed) return;
+        if (objectUrl) image.src = objectUrl;
+        else link.remove();
+      });
+    });
     return link;
+  }
+
+  /** Run `load` once `el` is near the viewport, or right away without IntersectionObserver. */
+  private whenNearViewport(el: Element, load: () => void): void {
+    if (typeof IntersectionObserver === 'undefined') {
+      load();
+      return;
+    }
+    if (!this.thumbObserver) {
+      this.thumbObserver = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          this.thumbObserver?.unobserve(entry.target);
+          const pending = this.pendingThumbs.get(entry.target);
+          this.pendingThumbs.delete(entry.target);
+          pending?.();
+        }
+      }, { rootMargin: '300px 0px' });
+    }
+    this.pendingThumbs.set(el, load);
+    this.thumbObserver.observe(el);
   }
 
   private canUseFeed(): boolean {
@@ -655,6 +688,8 @@ export class TelegramIntelPanel extends Panel {
 
   public destroy(): void {
     this.disposed = true;
+    this.thumbObserver?.disconnect();
+    this.thumbObserver = null;
     this.onAccessGranted = null;
     this.previewRequestId++;
     this.watchlistRequestId++;
