@@ -22,6 +22,26 @@ const buildVariant = (() => {
   }
 })();
 
+const PUBLIC_SITE_DOMAIN = 'worldmonitor.app';
+
+/**
+ * Whether this web host switches variants in place (stored choice + reload)
+ * rather than by navigating to another origin.
+ *
+ * The public site gives each variant its own subdomain, so its switcher
+ * navigates. Loopback dev hosts and self-hosted installs serve one origin, so
+ * navigating sent a self-hoster to tech.worldmonitor.app and the like, off
+ * their own install. Vercel previews keep the public behaviour.
+ */
+export function switchesVariantInPlace(hostname: string | null | undefined): boolean {
+  const host = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!host) return false;
+  if (host === 'localhost' || host === '127.0.0.1') return true;
+  return host !== PUBLIC_SITE_DOMAIN
+    && !host.endsWith(`.${PUBLIC_SITE_DOMAIN}`)
+    && !host.endsWith('.vercel.app');
+}
+
 function loadStoredVariant(): string | null {
   try {
     return localStorage.getItem('worldmonitor-variant');
@@ -54,7 +74,7 @@ export const SITE_VARIANT: string = (() => {
   if (h.startsWith('commodity.')) return 'commodity';
   if (h.startsWith('energy.')) return 'energy';
 
-  if (h === 'localhost' || h === '127.0.0.1') {
+  if (switchesVariantInPlace(h)) {
     const stored = loadStoredVariant();
     if (isSiteVariant(stored)) return stored;
     return buildVariant;
